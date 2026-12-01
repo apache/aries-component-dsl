@@ -53,6 +53,9 @@ public class CoalesceOSGiImpl<T> extends OSGiImpl<T> {
                 publishers[i] = t -> {
                     AtomicReference<OSGiResult> result =
                         new AtomicReference<>();
+                    // The publication can be deferred, so termination may
+                    // be requested before the result exists
+                    AtomicBoolean terminated = new AtomicBoolean();
 
                     synchronized (initialized) {
                         atomicInteger.incrementAndGet();
@@ -68,13 +71,32 @@ public class CoalesceOSGiImpl<T> extends OSGiImpl<T> {
                             }
                         }
 
-                        UpdateSupport.deferPublication(
-                            () -> result.set(op.publish(t)));
+                        UpdateSupport.deferPublication(() -> {
+                            if (terminated.get()) {
+                                return;
+                            }
+
+                            OSGiResult published = op.publish(t);
+
+                            result.set(published);
+
+                            if (terminated.get() &&
+                                result.compareAndSet(published, null)) {
+
+                                published.close();
+                            }
+                        });
                     }
 
                     return new OSGiResultImpl(() -> UpdateSupport.deferTermination(() -> {
                         synchronized (initialized) {
-                            result.get().close();
+                            terminated.set(true);
+
+                            OSGiResult toClose = result.getAndSet(null);
+
+                            if (toClose != null) {
+                                toClose.close();
+                            }
 
                             int current = atomicInteger.decrementAndGet();
 
@@ -98,7 +120,10 @@ public class CoalesceOSGiImpl<T> extends OSGiImpl<T> {
                     }),
                     () -> {
                         synchronized (initialized) {
-                            return result.get().update();
+                            OSGiResult current = result.get();
+
+                            // Nothing to update before the publication ends
+                            return current != null && current.update();
                         }
                     });
                 };
